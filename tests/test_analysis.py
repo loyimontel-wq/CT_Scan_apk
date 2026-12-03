@@ -97,3 +97,49 @@ def test_estimate_horizontal_shift_with_off_centre_roi():
     ) < 0.5
 
     assert result["correlation"] > 0.99
+
+
+
+
+def test_estimate_horizontal_shift_reports_correlation_peaks():
+
+    rng = np.random.default_rng(42)
+
+    image_a = rng.normal(
+        size=(80, 120)
+    ).astype(np.float32)
+
+    mirrored_b = np.roll(
+        image_a,
+        8,
+        axis=1,
+    )
+
+    image_b = np.fliplr(mirrored_b)
+
+    result = estimate_horizontal_shift(
+        image_a=image_a,
+        image_b=image_b,
+        row_range=(5, 75),
+        col_range=(10, 110),
+        max_shift=20,
+    )
+
+    peaks = result["correlation_peaks"]
+
+    assert len(peaks) > 0
+    assert len(peaks) <= 5
+
+    assert (
+        peaks[0]["shift_pixels"]
+        == result["integer_shift_pixels"]
+    )
+
+    peak_correlations = [
+        peak["correlation"] for peak in peaks
+    ]
+
+    assert peak_correlations == sorted(
+        peak_correlations,
+        reverse=True,
+    )

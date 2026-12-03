@@ -1,8 +1,17 @@
 
 import pytest
+import numpy as np
+from types import SimpleNamespace
 
+from ctscan.reconstruction import find_opposite_pairs
+from ctscan.reconstruction import calculate_cor_offset
 from ctscan.reconstruction import calculate_initial_cor
-
+from ctscan.reconstruction import ConeBeamGeometry
+from ctscan.reconstruction import create_cone_beam_geometry
+from ctscan.reconstruction import calculate_cone_beam_weights
+from ctscan.reconstruction import ramp_filter_projection
+from ctscan.reconstruction import (ReconstructionGrid,create_reconstruction_coordinates,
+)
 
 def test_calculate_initial_cor():
     config = {
@@ -39,9 +48,6 @@ def test_invalid_source_distance():
         calculate_initial_cor(config)
 
 
-from types import SimpleNamespace
-
-from ctscan.reconstruction import find_opposite_pairs
 
 
 def test_find_opposite_pairs():
@@ -60,7 +66,6 @@ def test_find_opposite_pairs():
     assert pairs[1]["projection_a"] == 2
     assert pairs[1]["projection_b"] == 4
 
-
 def test_find_opposite_pairs_across_zero_degrees():
     angle_data = SimpleNamespace(
         projection_numbers=[1, 2],
@@ -71,7 +76,6 @@ def test_find_opposite_pairs_across_zero_degrees():
 
     assert len(pairs) == 1
     assert pairs[0]["angular_error"] == 0.0
-
 
 def test_find_opposite_pairs_ignores_missing_opposite():
     angle_data = SimpleNamespace(
@@ -84,4 +88,128 @@ def test_find_opposite_pairs_ignores_missing_opposite():
     assert len(pairs) == 1
     assert pairs[0]["projection_a"] == 1
     assert pairs[0]["projection_b"] == 3
+
+def test_calculate_cor_offset():
+    cor_offset = calculate_cor_offset(
+        cor_pixels=1035.8357,
+        detector_pixels=2048,
+    )
+
+    assert cor_offset == pytest.approx(12.3357, abs=0.001)
+
+def test_cone_beam_geometry():
+    geometry = ConeBeamGeometry(
+        source_to_object=235.161392,
+        source_to_detector=1147.123,
+        detector_pixel_size_x=0.2,
+        detector_pixel_size_y=0.2,
+        detector_pixels_x=2048,
+        detector_pixels_y=2048,
+        cor_x=1035.8357,
+    )
+
+    assert geometry.detector_pixels_x == 2048
+    assert geometry.detector_pixels_y == 2048
+    assert geometry.cor_x == pytest.approx(1035.8357)
+
+def test_create_cone_beam_geometry():
+    config = {
+        "SrcToObject": 235.161392211914,
+        "SrcToDetector": 1147.123,
+        "DetectorPixelSizeX": 0.2,
+        "DetectorPixelSizeY": 0.2,
+        "DetectorPixelsX": 2048,
+        "DetectorPixelsY": 2048,
+        "ObjectOffsetX": 0.505766076888359,
+        "CentreOfRotationTop": 0.0,
+        "CentreOfRotationBottom": 0.0,
+    }
+
+    geometry = create_cone_beam_geometry(config)
+
+    assert geometry.source_to_object == pytest.approx(235.161392)
+    assert geometry.source_to_detector == pytest.approx(1147.123)
+    assert geometry.detector_pixel_size_x == pytest.approx(0.2)
+    assert geometry.detector_pixel_size_y == pytest.approx(0.2)
+    assert geometry.detector_pixels_x == 2048
+    assert geometry.detector_pixels_y == 2048
+    assert geometry.cor_x == pytest.approx(1035.8357, abs=0.001)
+
+def test_calculate_cone_beam_weights():
+    geometry = ConeBeamGeometry(
+        source_to_object=235.161392,
+        source_to_detector=1147.123,
+        detector_pixel_size_x=0.2,
+        detector_pixel_size_y=0.2,
+        detector_pixels_x=2048,
+        detector_pixels_y=2048,
+        cor_x=1035.8357,
+        detector_center_y=1023.5,
+        cor_top=0.0,
+        cor_bottom=0.0,
+    )
+
+    weights = calculate_cone_beam_weights(geometry)
+
+    assert weights.shape == (2048, 2048)
+    assert weights.dtype == np.float32
+
+    assert np.all(np.isfinite(weights))
+    assert np.all(weights > 0)
+    assert np.all(weights <= 1)
+
+    assert weights[1023, 1023] == pytest.approx(1.0, abs=0.001)
+    assert geometry.detector_center_y == pytest.approx(1023.5)
+    assert geometry.cor_top == pytest.approx(0.0)
+    assert geometry.cor_bottom == pytest.approx(0.0)
+
+def test_ramp_filter_projection():
+    projection = np.ones((8, 16), dtype=np.float32)
+
+    filtered = ramp_filter_projection(
+        projection,
+        detector_pixel_size_x=0.2,
+    )
+
+    assert filtered.shape == projection.shape
+    assert filtered.dtype == np.float32
+    assert np.all(np.isfinite(filtered))
+    assert np.any(np.abs(filtered) > 0)
+
+def test_reconstruction_grid():
+    grid = ReconstructionGrid(
+        width=344,
+        height=306,
+        pixel_size_x=0.041000205,
+        pixel_size_y=0.041000205,
+    )
+
+    assert grid.width == 344
+    assert grid.height == 306
+    assert grid.pixel_size_x == pytest.approx(0.041000205)
+    assert grid.pixel_size_y == pytest.approx(0.041000205)
+
+
+def test_create_reconstruction_coordinates():
+    grid = ReconstructionGrid(
+        width=344,
+        height=306,
+        pixel_size_x=0.041000205,
+        pixel_size_y=0.041000205,
+    )
+
+    x, y = create_reconstruction_coordinates(grid)
+
+    assert x.shape == (306, 344)
+    assert y.shape == (306, 344)
+
+    # Coordinates should be symmetric around the origin.
+    assert x[0, 0] == pytest.approx(-x[0, -1])
+    assert y[0, 0] == pytest.approx(-y[-1, 0])
+
+    # Check physical distance between neighbouring pixels.
+    assert x[0, 1] - x[0, 0] == pytest.approx(0.041000205)
+    assert y[0, 0] - y[1, 0] == pytest.approx(0.041000205)
+
+
 

@@ -90,10 +90,45 @@ def estimate_horizontal_shift(
 
         correlations.append(float(correlation))
 
+    
     correlations = np.asarray(correlations)
+
+    # Find all local correlation peaks.
+    peak_indices = []
+
+    for i in range(len(correlations)):
+
+        left_is_lower = (
+            i == 0 or correlations[i] >= correlations[i - 1]
+        )
+
+        right_is_lower = (
+            i == len(correlations) - 1
+            or correlations[i] >= correlations[i + 1]
+        )
+
+        if left_is_lower and right_is_lower:
+            peak_indices.append(i)
+
+    # Sort peaks from highest correlation to lowest.
+    peak_indices.sort(
+        key=lambda i: correlations[i],
+        reverse=True,
+    )
+
+    # Keep the five strongest peaks.
+
+    correlation_peaks = [
+        {
+            "shift_pixels": int(i - max_shift),
+            "correlation": float(correlations[i]),
+        }
+        for i in peak_indices[:5]
+    ]
 
     # Find the displacement with the highest correlation.
     best_index = int(np.argmax(correlations))
+
     best_shift = best_index - max_shift
 
     # Refine the result to subpixel precision.
@@ -115,7 +150,44 @@ def estimate_horizontal_shift(
     final_shift = best_shift + subpixel_offset
 
     return {
-        "shift_pixels": float(final_shift),
-        "integer_shift_pixels": int(best_shift),
-        "correlation": float(correlations[best_index]),
-    }
+    "shift_pixels": float(final_shift),
+    "integer_shift_pixels": int(best_shift),
+    "correlation": float(correlations[best_index]),
+    "correlation_peaks": correlation_peaks,
+}
+
+
+def test_estimate_horizontal_shift_reports_correlation_peaks():
+
+    rng = np.random.default_rng(42)
+
+    image_a = rng.normal(size=(80, 120)).astype(np.float32)
+
+    mirrored_b = np.roll(image_a, 8, axis=1)
+    image_b = np.fliplr(mirrored_b)
+
+    result = estimate_horizontal_shift(
+        image_a=image_a,
+        image_b=image_b,
+        row_range=(5, 75),
+        col_range=(10, 110),
+        max_shift=20,
+    )
+
+    peaks = result["correlation_peaks"]
+
+    assert len(peaks) > 0
+    assert len(peaks) <= 5
+
+    # The strongest reported peak must match the selected integer shift.
+    assert peaks[0]["shift_pixels"] == result["integer_shift_pixels"]
+
+    # Peaks must be ordered from highest to lowest correlation.
+    peak_correlations = [
+        peak["correlation"] for peak in peaks
+    ]
+
+    assert peak_correlations == sorted(
+        peak_correlations,
+        reverse=True,
+    )

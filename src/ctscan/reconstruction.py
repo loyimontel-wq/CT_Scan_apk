@@ -1,4 +1,33 @@
 import math 
+import numpy as np
+from scipy.fft import rfft, irfft, next_fast_len
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class ConeBeamGeometry:
+    source_to_object: float
+    source_to_detector: float
+
+    detector_pixel_size_x: float
+    detector_pixel_size_y: float
+
+    detector_pixels_x: int
+    detector_pixels_y: int
+
+    cor_x: float
+    detector_center_y: float
+
+    cor_top: float
+    cor_bottom: float
+
+
+@dataclass(frozen=True)
+class ReconstructionGrid:
+    width: int
+    height: int
+    pixel_size_x: float
+    pixel_size_y: float
+
 
 def calculate_initial_cor(xtekct: dict) -> float:
     required = ["SrcToObject",
@@ -104,3 +133,103 @@ def find_opposite_pairs(
         used_projections.add(number_b)
 
     return pairs
+
+def calculate_cor_offset(
+    cor_pixels: float,
+    detector_pixels: int,
+) -> float:
+
+    if not math.isfinite(cor_pixels):
+        raise ValueError("COR must be finite.")
+
+    if detector_pixels <= 0:
+        raise ValueError("Detector width must be positive.")
+
+    detector_centre = (detector_pixels - 1) / 2
+
+    return cor_pixels - detector_centre
+
+def create_cone_beam_geometry(xtekct: dict) -> ConeBeamGeometry:
+
+    required = [
+        "SrcToObject",
+        "SrcToDetector",
+        "DetectorPixelSizeX",
+        "DetectorPixelSizeY",
+        "DetectorPixelsX",
+        "DetectorPixelsY",
+        "ObjectOffsetX",
+        "CentreOfRotationTop",
+        "CentreOfRotationBottom",
+    ]
+
+    missing = [key for key in required if key not in xtekct]
+
+    if missing:
+        raise ValueError(
+            f"Missing XTekCT parameters: {', '.join(missing)}"
+        )
+
+    geometry = ConeBeamGeometry(
+        source_to_object=float(xtekct["SrcToObject"]),
+        source_to_detector=float(xtekct["SrcToDetector"]),
+        detector_pixel_size_x=float(xtekct["DetectorPixelSizeX"]),
+        detector_pixel_size_y=float(xtekct["DetectorPixelSizeY"]),
+        detector_pixels_x=int(xtekct["DetectorPixelsX"]),
+        detector_pixels_y=int(xtekct["DetectorPixelsY"]),
+        cor_x=calculate_initial_cor(xtekct),
+        detector_center_y=(
+            float(xtekct["DetectorPixelsY"]) - 1
+        ) / 2,
+        cor_top=float(xtekct["CentreOfRotationTop"]),
+        cor_bottom=float(xtekct["CentreOfRotationBottom"]),
+    )
+
+    return geometry
+
+def calculate_cone_beam_weights(geometry: ConeBeamGeometry,) -> np.ndarray:
+    x = (np.arange(geometry.detector_pixels_x)
+         - (geometry.detector_pixels_x - 1)/2) * geometry.detector_pixel_size_x
+    y = (np.arange(geometry.detector_pixels_y)
+         -(geometry.detector_pixels_y-1)/2) * geometry.detector_pixel_size_y
+
+    u, v = np.meshgrid(x, y)
+
+    weights = geometry.source_to_detector / np.sqrt (geometry.source_to_detector**2 + u**2 + v**2)
+
+    return weights.astype(np.float32)
+
+def ramp_filter_projection(projection: np.ndarray, detector_pixel_size_x: float,) -> np.ndarray:
+
+    if projection.ndim != 2:
+        raise ValueError("projection must be a 2D array.")
+    if not np.all(np.isfinite(projection)):
+        raise ValueError("projection must contain only finite values.")
+    if (not np.isfinite(detector_pixel_size_x) or detector_pixel_size_x <= 0 ):
+        raise ValueError("Detector pixel size must be positive and finite.")
+
+    projection = projection.astype(np.float32,copy=False)
+    rows, columns= projection.shape
+    padded_columns = next_fast_len(2*columns)
+    padded = np.zeros( (rows, padded_columns), dtype=np.float32,)
+    padded[:,:columns] = projection
+    frequencies = np.fft.rfftfreq(padded_columns, d=detector_pixel_size_x,)
+    ramp = np.abs(frequencies).astype(np.float32)
+    projection_fft = rfft(padded, axis=1)
+    filtered_fft = projection_fft * ramp[np.newaxis, :]
+    filtered = irfft(filtered_fft, n=padded_columns,axis=1)
+
+    return filtered[:, :columns].astype(np.float32)
+
+def create_reconstruction_coordinates(grid: ReconstructionGrid,) -> tuple[np.ndarray, np.ndarray]:
+
+    if grid.width <= 0 or grid.height <= 0:
+        raise ValueError("Grid dimensions must be positive.")
+    if (not np.isfinite(grid.pixel_size_x) or not np.isfinite(grid.pixel_size_y)or grid.pixel_size_x <= 0 or grid.pixel_size_y <= 0):
+        raise ValueError("Pixel sizes must be positive and finite.")
+
+    x_coordinates = (np.arange(grid.width)-(grid.width -1)/2) * grid.pixel_size_x
+    y_coordinates = ((grid.height - 1) / 2 - np.arange(grid.height)) * grid.pixel_size_y
+    x,y = np.meshgrid(x_coordinates, y_coordinates)
+
+    return x, y
