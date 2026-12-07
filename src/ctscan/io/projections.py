@@ -158,7 +158,7 @@ def iter_projections(projection_set: ProjectionSet,) -> Iterator[tuple[int, floa
             expected_shape = image.shape
             expected_dtype = image.dtype
         else:
-            load_projection(file,expected_shape=expected_shape,expected_dtype=expected_dtype,)
+            image = load_projection(file,expected_shape=expected_shape,expected_dtype=expected_dtype,)
         yield int(number),float(angle),image
 
 def validate_scan(scan_directory: str | Path, angle_file: str | Path, strict: bool = True,) -> ScanReport:
@@ -225,8 +225,7 @@ def validate_scan(scan_directory: str | Path, angle_file: str | Path, strict: bo
             if strict:
                 break
     has_malformed_angles = bool(angle_data.malformed_rows)
-    print("Malformed rows:", angle_data.malformed_rows)
-    print("Has malformed angles:", has_malformed_angles)
+
     is_valid = (
             len(projection_set.files) > 0
             and not has_duplicates

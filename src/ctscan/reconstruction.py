@@ -1,5 +1,7 @@
 import math 
+import tifffile
 import numpy as np
+from .preprocessing import log_transform
 from scipy.fft import rfft, irfft, next_fast_len
 from dataclasses import dataclass
 
@@ -61,8 +63,6 @@ def calculate_initial_cor(xtekct: dict) -> float:
 
 
     return detector_centre + offset_pixels
-
-
 
 def find_opposite_pairs(
     angle_data,
@@ -149,7 +149,10 @@ def calculate_cor_offset(
 
     return cor_pixels - detector_centre
 
-def create_cone_beam_geometry(xtekct: dict) -> ConeBeamGeometry:
+def create_cone_beam_geometry(
+    xtekct: dict,
+    cor_x: float | None = None,
+) -> ConeBeamGeometry:
 
     required = [
         "SrcToObject",
@@ -158,9 +161,6 @@ def create_cone_beam_geometry(xtekct: dict) -> ConeBeamGeometry:
         "DetectorPixelSizeY",
         "DetectorPixelsX",
         "DetectorPixelsY",
-        "ObjectOffsetX",
-        "CentreOfRotationTop",
-        "CentreOfRotationBottom",
     ]
 
     missing = [key for key in required if key not in xtekct]
@@ -170,6 +170,9 @@ def create_cone_beam_geometry(xtekct: dict) -> ConeBeamGeometry:
             f"Missing XTekCT parameters: {', '.join(missing)}"
         )
 
+    if cor_x is None:
+        cor_x = (int(xtekct["DetectorPixelsX"]) - 1) / 2
+
     geometry = ConeBeamGeometry(
         source_to_object=float(xtekct["SrcToObject"]),
         source_to_detector=float(xtekct["SrcToDetector"]),
@@ -177,12 +180,12 @@ def create_cone_beam_geometry(xtekct: dict) -> ConeBeamGeometry:
         detector_pixel_size_y=float(xtekct["DetectorPixelSizeY"]),
         detector_pixels_x=int(xtekct["DetectorPixelsX"]),
         detector_pixels_y=int(xtekct["DetectorPixelsY"]),
-        cor_x=calculate_initial_cor(xtekct),
+        cor_x=float(cor_x),
         detector_center_y=(
             float(xtekct["DetectorPixelsY"]) - 1
         ) / 2,
-        cor_top=float(xtekct["CentreOfRotationTop"]),
-        cor_bottom=float(xtekct["CentreOfRotationBottom"]),
+        cor_top=float(xtekct.get("CentreOfRotationTop", 0.0)),
+        cor_bottom=float(xtekct.get("CentreOfRotationBottom", 0.0)),
     )
 
     return geometry
@@ -233,3 +236,212 @@ def create_reconstruction_coordinates(grid: ReconstructionGrid,) -> tuple[np.nda
     x,y = np.meshgrid(x_coordinates, y_coordinates)
 
     return x, y
+
+def calculate_detector_coordinates(x: np.ndarray, y: np.ndarray, angle: float, geometry: ConeBeamGeometry,) -> tuple[np.ndarray,np.ndarray]:
+
+    angle_rad = np.deg2rad(angle)
+    radial_position = ( x*np.cos(angle_rad) + y*np.sin(angle_rad))
+    tangential_position = ( -x*np.sin(angle_rad) + y* np.cos(angle_rad))
+    denominator = geometry.source_to_object - radial_position
+    if np.any(denominator<=0):
+        raise ValueError("Reconstruction points must remain in front of the X-ray source.")
+
+    magnification =geometry.source_to_detector/denominator
+    detector_u = ( geometry.cor_x + magnification * tangential_position/geometry.detector_pixel_size_x)
+    detector_v = np.full_like(detector_u, geometry.detector_center_y,dtype=np.float32,)
+
+    return detector_u, detector_v
+
+def bilinear_interpolation(projection: np.ndarray,
+                           detector_u: np.ndarray,
+                           detector_v: np.ndarray,)-> np.ndarray:
+
+    if projection.ndim != 2:
+        raise ValueError("Prjection must be a 2D image.")
+    if detector_u.shape != detector_v.shape:
+        raise ValueError("Detector coordinate arrays must have the same shape.")
+    if not np.all(np.isfinite(detector_u)) or not np.all(np.isfinite(detector_v)):
+        raise ValueError("Detector coordinates must be finite.")
+    image = projection.astype(np.float32, copy=False)
+    height, width = image.shape
+    sampled = np.zeros(detector_u.shape,dtype=np.float32)
+    valid = ((detector_u>=0)&(detector_u<=width-1)&(detector_v>=0)&(detector_v<=height-1))
+
+    u = detector_u[valid]
+    v = detector_v[valid]
+
+    u0 = np.floor(u).astype(np.intp)
+    v0 = np.floor(v).astype(np.intp)
+
+    u1 = np.minimum(u0+1, width-1)
+    v1 = np.minimum(v0+1, height-1)
+
+    du = u - u0
+    dv = v - v0
+
+    top_left = image[v0, u0]
+    top_right = image[v0, u1]
+    bottom_left = image[v1, u0]
+    bottom_right = image[v1, u1]
+
+    top = top_left * (1-du)+top_right * du
+    bottom = bottom_left * (1-du)+bottom_right*du
+
+    sampled[valid] = top * (1-dv) + bottom * dv
+
+    return sampled
+
+def backproject_projection(
+    filtered_projection: np.ndarray,
+    angle: float,
+    x: np.ndarray,
+    y: np.ndarray,
+    geometry: ConeBeamGeometry,
+) -> np.ndarray:
+
+    if filtered_projection.ndim != 2:
+        raise ValueError("Filtered projection must be a 2D image.")
+
+    if x.shape != y.shape:
+        raise ValueError(
+            "Reconstruction coordinate arrays must have the same shape."
+        )
+
+    if not np.isfinite(angle):
+        raise ValueError("Projection angle must be finite.")
+
+    if not np.all(np.isfinite(filtered_projection)):
+        raise ValueError("Filtered projection contains non-finite values.")
+
+    detector_u, detector_v = calculate_detector_coordinates(
+        x,
+        y,
+        angle,
+        geometry,
+    )
+
+    sampled_values = bilinear_interpolation(
+        filtered_projection,
+        detector_u,
+        detector_v,
+    )
+
+    angle_rad = np.deg2rad(angle)
+
+    radial_position = (
+        x * np.cos(angle_rad)
+        + y * np.sin(angle_rad)
+    )
+
+    denominator = geometry.source_to_object - radial_position
+
+    magnification = geometry.source_to_object / denominator
+
+    backprojection_factor = magnification**2
+
+    contribution = sampled_values * backprojection_factor
+
+    return contribution.astype(np.float32)
+
+def prepare_projection(
+    projection: np.ndarray,
+    geometry: ConeBeamGeometry,
+    weights: np.ndarray | None = None
+) -> np.ndarray:
+
+    if projection.ndim != 2:
+        raise ValueError("Projection must be a 2D image.")
+
+    expected_shape = (
+        geometry.detector_pixels_y,
+        geometry.detector_pixels_x,
+    )
+
+    if projection.shape != expected_shape:
+        raise ValueError(
+            f"Projection shape must be {expected_shape}, "
+            f"got {projection.shape}."
+        )
+    if weights is None:
+        weights = calculate_cone_beam_weights(geometry)
+    if weights.shape != projection.shape:
+        raise ValueError("Weight array must match projection dimensions.")
+    
+    weighted_projection = projection.astype(
+        np.float32,
+        copy=False,
+    ) * weights
+
+    filtered_projection = ramp_filter_projection(
+        weighted_projection,
+        geometry.detector_pixel_size_x,
+    )
+
+    return filtered_projection
+
+def calculate_angular_weights(
+    angles: np.ndarray,
+) -> np.ndarray:
+
+    if angles.ndim != 1 or angles.size < 2:
+        raise ValueError("At least two projection angles are required.")
+
+    if not np.all(np.isfinite(angles)):
+        raise ValueError("Projection angles must be finite.")
+
+    angles_rad = np.unwrap(np.deg2rad(angles))
+
+    angle_differences = np.diff(angles_rad)
+
+    if np.any(angle_differences <= 0):
+        raise ValueError(
+            "Projection angles must be in increasing acquisition order."
+        )
+
+    full_rotation = 2.0 * np.pi
+
+    closing_gap = full_rotation - (
+        angles_rad[-1] - angles_rad[0]
+    )
+
+    if closing_gap <= 0:
+        raise ValueError(
+            "Projection angles must cover less than one full rotation."
+        )
+
+    weights = np.empty(angles.size, dtype=np.float64)
+
+    weights[0] = (
+        closing_gap + angle_differences[0]
+    ) / 2.0
+
+    weights[-1] = (
+        angle_differences[-1] + closing_gap
+    ) / 2.0
+
+    weights[1:-1] = (
+        angle_differences[:-1] + angle_differences[1:]
+    ) / 2.0
+
+    return weights
+
+def reconstruct_slice(projection_files: list,
+                      angles: np.ndarray,
+                      geometry: ConeBeamGeometry,
+                      grid: ReconstructionGrid,
+                      i0: float = 60000.0,) -> np.ndarray:
+    if len(projection_files) != len(angles):
+        raise ValueError("Number of projection files must match number of angles.")
+    angular_weights = calculate_angular_weights(angles)
+    x, y = create_reconstruction_coordinates(grid)
+    reconstruction = np.zeros((grid.height,grid.width),dtype=np.float32,)
+    cone_weights = calculate_cone_beam_weights(geometry)
+
+    for filename, angle, angular_weight in zip(projection_files,angles,angular_weights,strict=True,):
+        projection = tifffile.imread(filename)
+        attenuation, _ = log_transform(projection,i0=i0,)
+        prepared_projection = prepare_projection(attenuation,geometry,cone_weights,)
+        contribution = backproject_projection(prepared_projection,angle,x,y,geometry,)
+        reconstruction += contribution * angular_weight
+    return reconstruction
+
