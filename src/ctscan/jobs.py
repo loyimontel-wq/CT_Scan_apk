@@ -4,6 +4,8 @@ Nothing here imports Qt, so the GUI only has to call these from a worker
 thread and show what they return (and they can be tested without a display).
 """
 
+import hashlib
+import json
 import math
 import time
 from collections.abc import Callable
@@ -13,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import tifffile
 
+from . import parallel
 from . import reconstruction as rec
 from .cor_shift import estimate_cor_from_pairs
 from .io.angles import read_angles
@@ -365,6 +368,114 @@ def cor_x_from_settings(geometry: rec.ConeBeamGeometry, settings: Reconstruction
 # --------------------------------------------------------------------------
 # Reconstruction
 # --------------------------------------------------------------------------
+def checkpoint_folder(
+    checkpoint_root: str | Path,
+    projection_set,
+    xtekct: dict,
+    settings: ReconstructionSettings,
+    cor_x: float,
+) -> tuple[Path, str]:
+    """Folder (and key) that holds the checkpoints of exactly this
+    reconstruction: a different setting, projection set or COR gives a
+    different folder, so a checkpoint can never be resumed into the wrong run."""
+    files, angles, numbers = select_projections(projection_set, settings.step)
+    settings_dict = asdict(settings)
+    settings_dict["cor_offset_px"] = round(float(settings.cor_offset_px), 4)
+    description = {
+        "settings": settings_dict,
+        "first": str(files[0]),
+        "last": str(files[-1]),
+        "count": len(files),
+        "angle_sum": round(float(np.sum(angles)), 6),
+        "cor_x": round(float(cor_x), 6),
+        "SOD": xtekct.get("SrcToObject"),
+        "SDD": xtekct.get("SrcToDetector"),
+    }
+    key = hashlib.sha1(
+        json.dumps(description, sort_keys=True, default=str).encode()
+    ).hexdigest()[:16]
+    return Path(checkpoint_root) / f"ckpt_{key}", key
+
+
+def find_checkpoint(
+    checkpoint_root: str | Path,
+    projection_set,
+    xtekct: dict,
+    settings: ReconstructionSettings,
+) -> dict | None:
+    """A stopped run of exactly these settings, if there is one:
+    {"folder", "fraction"}. Only for the 'value' COR mode (the GUI's)."""
+    if settings.cor_mode != "value":
+        return None
+    geometry = rec.create_cone_beam_geometry(xtekct, binning=settings.binning)
+    cor_x = cor_x_from_settings(geometry, settings)
+    folder, _ = checkpoint_folder(checkpoint_root, projection_set, xtekct, settings, cor_x)
+    info = parallel.checkpoint_progress(folder)
+    if info is None or info["fraction"] <= 0:
+        return None
+    return {"folder": folder, "fraction": info["fraction"]}
+
+
+def list_stopped_runs(checkpoint_root: str | Path) -> list[dict]:
+    """Every stopped run found in the checkpoint folder: {"folder", "fraction"}."""
+    root = Path(checkpoint_root)
+    runs = []
+    if root.is_dir():
+        for folder in sorted(root.glob("ckpt_*")):
+            info = parallel.checkpoint_progress(folder)
+            if info is not None and info["fraction"] > 0:
+                runs.append({"folder": folder, "fraction": info["fraction"]})
+    return runs
+
+
+def verify_stopped_run(
+    projection_set,
+    xtekct: dict,
+    settings: ReconstructionSettings,
+    folder: str | Path,
+    checkpoint_root: str | Path,
+    progress: Progress | None = None,
+    cancelled: Cancelled | None = None,
+) -> dict:
+    """Check a stopped run against the CURRENT settings (see
+    parallel.verify_checkpoint). If they match, the run is renamed so the
+    normal Resume finds it. Returns the check result plus "adopted"."""
+    settings.validate()
+    if settings.cor_mode != "value":
+        raise ValueError("Only a run with a set COR value can be checked.")
+
+    files, angles, _ = select_projections(projection_set, settings.step)
+    geometry = rec.create_cone_beam_geometry(xtekct, binning=settings.binning)
+    cor_x = cor_x_from_settings(geometry, settings)
+    geometry = rec.with_cor(geometry, cor_x)
+    flat, dark = _references(settings)
+
+    def on_progress(done: int, total: int) -> None:
+        _check(cancelled)
+        if progress:
+            progress("Checking the stopped run", done, total)
+
+    try:
+        result = parallel.verify_checkpoint(
+            files, angles, geometry, folder,
+            z_rows=settings.z_rows, i0=settings.i0, flat=flat, dark=dark,
+            binning=settings.binning, beam_hardening=settings.beam_hardening,
+            window=settings.window, cutoff=settings.cutoff,
+            angle_sign=settings.angle_sign,
+            progress=on_progress, cancelled=cancelled,
+        )
+    except parallel.Cancelled:
+        raise JobCancelled() from None
+
+    result["adopted"] = False
+    if result["match"]:
+        target, key = checkpoint_folder(checkpoint_root, projection_set, xtekct, settings, cor_x)
+        parallel.adopt_checkpoint(folder, target, key)
+        result["adopted"] = True
+
+    return result
+
+
 @dataclass
 class ReconstructionResult:
     volume: np.ndarray
@@ -381,7 +492,11 @@ def run_reconstruction(
     settings: ReconstructionSettings,
     progress: Progress | None = None,
     cancelled: Cancelled | None = None,
+    workers: int | None = None,
+    checkpoint_root: str | Path | None = None,
 ) -> ReconstructionResult:
+    """`workers` = number of CPU processes (None = all but one core).
+    `checkpoint_root` = folder for resumable checkpoints (None = none)."""
     started = time.time()
     settings.validate()
 
@@ -415,26 +530,41 @@ def run_reconstruction(
     cor_info["offset_from_centre_binned_px"] = float(cor_x - (geometry.detector_pixels_x - 1) / 2)
 
     def on_progress(done: int, total: int) -> None:
-        _check(cancelled)
         if progress:
             progress("Reconstructing", done, total)
 
-    volume = rec.reconstruct_volume(
-        files,
-        angles,
-        geometry,
-        z_rows=z_rows,
-        i0=settings.i0,
-        flat=flat,
-        dark=dark,
-        binning=settings.binning,
-        beam_hardening=settings.beam_hardening,
-        window=settings.window,
-        cutoff=settings.cutoff,
-        angle_sign=settings.angle_sign,
-        allow_partial=settings.allow_partial,
-        progress=on_progress,
-    )
+    folder = key = None
+    if checkpoint_root is not None:
+        folder, key = checkpoint_folder(
+            checkpoint_root, projection_set, xtekct, settings, cor_x
+        )
+
+    worker_count = int(workers or parallel.default_workers())
+
+    try:
+        volume = parallel.reconstruct_parallel(
+            files,
+            angles,
+            geometry,
+            z_rows=z_rows,
+            i0=settings.i0,
+            flat=flat,
+            dark=dark,
+            binning=settings.binning,
+            beam_hardening=settings.beam_hardening,
+            window=settings.window,
+            cutoff=settings.cutoff,
+            angle_sign=settings.angle_sign,
+            allow_partial=settings.allow_partial,
+            workers=worker_count,
+            checkpoint_dir=folder,
+            key=key or "",
+            progress=on_progress,
+            cancelled=cancelled,
+            notice=(lambda text: progress(text, 0, 1)) if progress else None,
+        )
+    except parallel.Cancelled:
+        raise JobCancelled() from None
 
     volume = apply_circular_mask(volume, settings.mask_radius_percent)
 
@@ -455,6 +585,7 @@ def run_reconstruction(
             ],
         },
         "centre_of_rotation": cor_info,
+        "processes": worker_count,
         "filter": {"window": settings.window, "cutoff": settings.cutoff, "kernel": "spatial Ram-Lak"},
         "seconds": round(seconds, 1),
     }

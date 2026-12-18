@@ -1,5 +1,6 @@
 import dataclasses
 import datetime
+import time
 from pathlib import Path
 
 from PySide6.QtWidgets import (
@@ -7,8 +8,9 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QLabel,
     QMainWindow,
+    QFrame,
+    QGridLayout,
     QSplitter,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
     QMessageBox,
@@ -29,9 +31,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
 import numpy as np
 
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 
-from ctscan import jobs, viewing
+from ctscan import jobs, parallel, viewing
 from ctscan import reconstruction as rec
 from ctscan.export import (
     find_saved_volume,
@@ -40,6 +42,9 @@ from ctscan.export import (
     new_run_folder,
     save_volume,
 )
+from ctscan.gui import theme
+from ctscan.gui.viewer import ImageViewer, ZoomLabel  # noqa: F401
+from ctscan.gui.widgets import CollapsibleSection, NavTabs
 from ctscan.io.projections import load_projection
 
 
@@ -82,173 +87,6 @@ class JobWorker(QThread):
         self.succeeded.emit(result)
 
 
-class ZoomLabel(QLabel):
-    """Image viewer with zoom and pan. Mouse wheel = zoom towards the cursor,
-    drag = move, double-click = fit to window. The zoom and position are kept
-    while you scroll through slices of the same size."""
-
-    MAX_ZOOM = 40.0
-
-    def __init__(self, text="", parent=None):
-        super().__init__(text, parent)
-        self._pixmap = None
-        self._zoom = 1.0           # 1 = fit to window
-        self._pan = QPointF(0.0, 0.0)
-        self._drag_start = None
-        self.setMinimumSize(200, 200)
-        self.setMouseTracking(False)
-
-    # -- public ----------------------------------------------------------
-    def set_source(self, pixmap):
-
-        if (
-            self._pixmap is None
-            or pixmap.size() != self._pixmap.size()
-        ):
-            self._zoom = 1.0
-            self._pan = QPointF(0.0, 0.0)
-
-        self._pixmap = pixmap
-        self.update()
-
-    def reset_view(self):
-
-        self._zoom = 1.0
-        self._pan = QPointF(0.0, 0.0)
-        self.update()
-
-    # -- geometry --------------------------------------------------------
-    def _scale(self):
-
-        if self._pixmap is None or self._pixmap.isNull():
-            return 1.0
-
-        fit = min(
-            self.width() / self._pixmap.width(),
-            self.height() / self._pixmap.height(),
-        )
-
-        return fit * self._zoom
-
-    def _top_left(self, scale):
-
-        return QPointF(
-            (self.width() - self._pixmap.width() * scale) / 2.0 + self._pan.x(),
-            (self.height() - self._pixmap.height() * scale) / 2.0 + self._pan.y(),
-        )
-
-    def _limit_pan(self):
-
-        # keep at least part of the image on screen
-        scale = self._scale()
-        width = self._pixmap.width() * scale
-        height = self._pixmap.height() * scale
-
-        limit_x = max(0.0, (width + self.width()) / 2.0 - 40.0)
-        limit_y = max(0.0, (height + self.height()) / 2.0 - 40.0)
-
-        self._pan.setX(min(max(self._pan.x(), -limit_x), limit_x))
-        self._pan.setY(min(max(self._pan.y(), -limit_y), limit_y))
-
-    # -- events ----------------------------------------------------------
-    def paintEvent(self, event):
-
-        if self._pixmap is None or self._pixmap.isNull():
-            super().paintEvent(event)
-            return
-
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#17191d"))
-
-        scale = self._scale()
-        top_left = self._top_left(scale)
-
-        # real pixels when zoomed in far, smooth when fitted
-        painter.setRenderHint(
-            QPainter.RenderHint.SmoothPixmapTransform,
-            scale < 1.5,
-        )
-
-        target = QRectF(
-            top_left.x(),
-            top_left.y(),
-            self._pixmap.width() * scale,
-            self._pixmap.height() * scale,
-        )
-
-        painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
-
-        painter.setPen(QColor(200, 200, 200))
-        hint = (
-            f"{scale * 100:.0f} %   (wheel: zoom, drag: move, "
-            "double-click: fit)"
-            if self._zoom > 1.0
-            else "wheel: zoom"
-        )
-        painter.drawText(8, self.height() - 8, hint)
-        painter.end()
-
-    def wheelEvent(self, event):
-
-        if self._pixmap is None or self._pixmap.isNull():
-            return
-
-        steps = event.angleDelta().y() / 120.0
-
-        if steps == 0:
-            return
-
-        old_scale = self._scale()
-        cursor = event.position()
-
-        image_point = (cursor - self._top_left(old_scale)) / old_scale
-
-        self._zoom = min(max(self._zoom * (1.25 ** steps), 1.0), self.MAX_ZOOM)
-
-        new_scale = self._scale()
-
-        if self._zoom <= 1.0:
-            self._pan = QPointF(0.0, 0.0)
-        else:
-            # keep the point under the cursor where it was
-            wanted = cursor - image_point * new_scale
-            base = self._top_left(new_scale) - self._pan
-            self._pan = wanted - base
-            self._limit_pan()
-
-        self.update()
-        event.accept()
-
-    def mousePressEvent(self, event):
-
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._pixmap is not None
-            and self._zoom > 1.0
-        ):
-            self._drag_start = (event.position(), QPointF(self._pan))
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-
-    def mouseMoveEvent(self, event):
-
-        if self._drag_start is None:
-            return
-
-        start, pan = self._drag_start
-        self._pan = pan + (event.position() - start)
-        self._limit_pan()
-        self.update()
-
-    def mouseReleaseEvent(self, event):
-
-        self._drag_start = None
-        self.unsetCursor()
-
-    def mouseDoubleClickEvent(self, event):
-
-        self.reset_view()
-
-
 class SliceLineLabel(QLabel):
     """Shows the projection thumbnail. Click or drag up and down to move the
     slice line; emits the vertical position as a fraction (0 = top, 1 = bottom)
@@ -287,8 +125,8 @@ class CTScanWindow(QMainWindow):
 
         # Main window configuration
         self.setWindowTitle("CT Reconstruction")
-        self.resize(1200, 750)
-        self.setMinimumSize(900, 600)
+        self.resize(1440, 860)
+        self.setMinimumSize(1000, 640)
 
         # Current scan information
         self.xtekct_path = None
@@ -328,7 +166,7 @@ class CTScanWindow(QMainWindow):
         self.create_main_layout()
 
         # Initial application status
-        self.statusBar().showMessage("Ready - No scan loaded")
+        self.set_status("Ready - No scan loaded")
 
     def create_menu(self):
 
@@ -357,19 +195,31 @@ class CTScanWindow(QMainWindow):
 
     def create_main_layout(self):
 
-        # Main horizontal splitter
-        splitter = QSplitter()
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # LEFT: Control panel
-        self.tabs = QTabWidget()
+        # The progress bar and the run buttons live in the bottom bar, so it
+        # is built before the pages that used to hold them.
+        action_bar = self.create_action_bar()
+
+        # RIGHT: the image viewer (toolbar, zoomable canvas, information)
+        self.image_viewer = ImageViewer()
+        self.viewer_label = self.image_viewer.canvas
+        self.viewer = self.image_viewer
+
+        self.image_viewer.preview_button.clicked.connect(self.start_preview)
+        self.image_viewer.fullscreenToggled.connect(self.toggle_fullscreen)
+
+        # LEFT: navigation pages
+        self.tabs = NavTabs(self)
 
         self.tabs.addTab(
-            self.create_image_tab(),
-            "Image",
+            self.create_image_tab(), "Image", theme.make_icon("image")
         )
         self.tabs.addTab(
-            self.create_cor_tab(),
-            "Centre of rotation",
+            self.create_cor_tab(), "Centre of rotation", theme.make_icon("cor")
         )
 
         setup_tab = QWidget()
@@ -383,56 +233,259 @@ class CTScanWindow(QMainWindow):
         setup_layout.addWidget(self.setup_info)
         setup_layout.addStretch()
 
-        self.tabs.addTab(setup_tab, "Setup")
+        self.tabs.addTab(setup_tab, "Setup", theme.make_icon("setup"))
         self.tabs.addTab(
             self.create_calibration_tab(),
             "Calibration",
+            theme.make_icon("calibration"),
         )
-
         self.tabs.addTab(
-            self.create_volume_tab(),
-            "Volume",
+            self.create_volume_tab(), "Volume", theme.make_icon("volume")
         )
 
-        # RIGHT: Image viewing area
-        self.viewer = QWidget()
-        viewer_layout = QVBoxLayout(self.viewer)
+        # navigation bar across the top
+        self.nav_widget = QWidget()
+        nav_layout = QHBoxLayout(self.nav_widget)
+        nav_layout.setContentsMargins(12, 10, 12, 0)
+        nav_layout.addWidget(self.tabs.bar)
+        nav_layout.addStretch(1)
 
-        self.viewer_label = ZoomLabel(
-            "Image and reconstruction viewer\n\n"
-            "No image loaded"
+        # left column: scan information above the active page
+        self.left_panel = QWidget()
+        left = QVBoxLayout(self.left_panel)
+        left.setContentsMargins(12, 12, 6, 12)
+        left.setSpacing(10)
+        left.addWidget(self.create_scan_info_section())
+        left.addWidget(self.tabs.stack, 1)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(6, 12, 12, 12)
+        right_layout.addWidget(self.image_viewer)
+
+        self.splitter = QSplitter()
+        self.splitter.addWidget(self.left_panel)
+        self.splitter.addWidget(right)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setStretchFactor(0, 46)
+        self.splitter.setStretchFactor(1, 54)
+        self.splitter.setSizes([46, 54])
+
+        root.addWidget(self.nav_widget)
+        root.addWidget(self.splitter, 1)
+        root.addWidget(action_bar)
+
+        self.setCentralWidget(central)
+
+        self.binning_input.valueChanged.connect(self.update_scan_info)
+
+        QShortcut(QKeySequence("Esc"), self).activated.connect(
+            self.leave_fullscreen
         )
-
-        self.viewer_label.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-
-        self.viewer_label.setStyleSheet(
-            """
-            background-color: #17191d;
-            color: #cccccc;
-            font-size: 18px;
-            """
-        )
-
-        viewer_layout.addWidget(self.viewer_label)
-
-        # Add both panels to the splitter
-        splitter.addWidget(self.tabs)
-        splitter.addWidget(self.viewer)
-
-        # Initial panel proportions
-        splitter.setSizes([380, 820])
-
-        # Make the viewing area expand more than the controls
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-
-        # Set the splitter as the main window content
-        self.setCentralWidget(splitter)
 
         self.connect_preview_signals()
         self.refresh_buttons()
+
+    # ------------------------------------------------------------------
+    # Scan information, bottom bar, full screen
+    # ------------------------------------------------------------------
+    def create_scan_info_section(self):
+
+        self.scan_info_section = CollapsibleSection(
+            "Scan information", expanded=True
+        )
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(4)
+        grid.setColumnStretch(1, 1)
+
+        self.info_values = {}
+
+        rows = (
+            ("file", "Scan file"),
+            ("projections", "Projections"),
+            ("angles", "Angular range"),
+            ("detector", "Detector"),
+            ("voxel", "Voxel size"),
+            ("volume", "Volume"),
+        )
+
+        for row, (key, title) in enumerate(rows):
+            name = QLabel(title)
+            name.setStyleSheet(f"color: {theme.TEXT_SECONDARY};")
+            value = QLabel("-")
+            value.setWordWrap(True)
+            value.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            grid.addWidget(name, row, 0, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(value, row, 1)
+            self.info_values[key] = value
+
+        self.scan_info_section.body.addLayout(grid)
+
+        return self.scan_info_section
+
+    def update_scan_info(self, *_):
+
+        values = self.info_values
+
+        def set_all(text):
+            for label in values.values():
+                label.setText(text)
+
+        if self.scan is None or self.xtekct_data is None:
+            set_all("-")
+            return
+
+        xtekct = self.xtekct_data
+        pset = self.projection_set
+
+        values["file"].setText(self.xtekct_path.name)
+
+        matched = len(pset.files) if pset is not None else 0
+        values["projections"].setText(
+            f"{matched} matched ({len(self.projection_files)} TIFF files)"
+        )
+
+        try:
+            angles = pset.angles
+            values["angles"].setText(
+                f"{float(angles.min()):.2f} to {float(angles.max()):.2f} deg "
+                f"({rec.calculate_scan_coverage(angles):.1f} deg covered)"
+            )
+        except Exception:
+            values["angles"].setText("-")
+
+        try:
+            values["detector"].setText(
+                f"{int(xtekct['DetectorPixelsX'])} x "
+                f"{int(xtekct['DetectorPixelsY'])} px, "
+                f"{float(xtekct['DetectorPixelSizeX']):g} mm pixels"
+            )
+        except Exception:
+            values["detector"].setText("-")
+
+        try:
+            binning = self.binning_input.value()
+            geometry = rec.create_cone_beam_geometry(xtekct, binning=binning)
+            grid = rec.default_reconstruction_grid(geometry)
+
+            values["voxel"].setText(
+                f"{geometry.virtual_pixel_size_x * 1000:.1f} um "
+                f"(binning {binning}x)"
+            )
+            values["volume"].setText(
+                f"{grid.width} x {grid.height} x "
+                f"{geometry.detector_pixels_y} voxels"
+            )
+        except Exception:
+            values["voxel"].setText("-")
+            values["volume"].setText("-")
+
+    def create_action_bar(self):
+
+        bar = QFrame()
+        bar.setObjectName("actionBar")
+
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(14)
+
+        self.status_icon = QLabel()
+        self.status_icon.setFixedSize(20, 20)
+
+        self.status_text = QLabel("Ready")
+        self.status_text.setObjectName("statusText")
+
+        self.progress_label = QLabel("Idle")
+        self.progress_label.setObjectName("progressText")
+        self.progress_label.setMinimumWidth(1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+
+        progress_box = QWidget()
+        progress_layout = QVBoxLayout(progress_box)
+        progress_layout.setContentsMargins(0, 0, 0, 0)
+        progress_layout.setSpacing(4)
+        progress_layout.addWidget(self.progress_label)
+        progress_layout.addWidget(self.progress_bar)
+
+        self.bottom_preview_button = QPushButton("Show preview")
+        self.bottom_preview_button.setEnabled(False)
+        self.bottom_preview_button.clicked.connect(self.start_preview)
+
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_job)
+
+        self.reconstruct_button = QPushButton("Run reconstruction")
+        self.reconstruct_button.setProperty("class", "primary")
+        self.reconstruct_button.setIcon(theme.make_icon("play", "#FFFFFF"))
+        self.reconstruct_button.setEnabled(False)
+        self.reconstruct_button.clicked.connect(self.start_reconstruction)
+
+        layout.addWidget(self.status_icon)
+        layout.addWidget(self.status_text, 2)
+        layout.addWidget(progress_box, 3)
+        layout.addWidget(self.bottom_preview_button)
+        layout.addWidget(self.cancel_button)
+        layout.addWidget(self.reconstruct_button)
+
+        return bar
+
+    def set_status(self, text, kind=None):
+
+        """Message in the bottom bar. The colour of the dot follows the text
+        unless `kind` ("ok", "busy", "warning", "error") is given."""
+
+        if kind is None:
+            lowered = str(text).lower()
+
+            if "fail" in lowered or "error" in lowered:
+                kind = "error"
+            elif "cancel" in lowered:
+                kind = "warning"
+            elif str(text).rstrip().endswith("..."):
+                kind = "busy"
+            else:
+                kind = "ok"
+
+        colour = {
+            "ok": theme.SUCCESS,
+            "busy": theme.HIGHLIGHT,
+            "warning": theme.WARNING,
+            "error": theme.ERROR,
+        }.get(kind, theme.SUCCESS)
+
+        self.status_icon.setPixmap(
+            theme.make_icon("dot", colour, 20).pixmap(20, 20)
+        )
+        self.status_text.setText(str(text))
+        self.status_text.setToolTip(str(text))
+
+    def toggle_fullscreen(self, on):
+
+        self.left_panel.setVisible(not on)
+        self.nav_widget.setVisible(not on)
+        self.menuBar().setVisible(not on)
+
+        if on:
+            self._was_maximized = self.isMaximized()
+            self.showFullScreen()
+        elif getattr(self, "_was_maximized", False):
+            self.showMaximized()
+        else:
+            self.showNormal()
+
+    def leave_fullscreen(self):
+
+        if self.image_viewer.fullscreen_button.isChecked():
+            self.image_viewer.fullscreen_button.setChecked(False)
 
     def create_calibration_tab(self):
 
@@ -525,6 +578,8 @@ class CTScanWindow(QMainWindow):
         # Store the original image for future resizing
         self.original_pixmap = QPixmap.fromImage(qt_image)
 
+        self.image_viewer.set_info(dims=f"{width} x {height} px")
+
         # Display the image at the current viewer size
         self.update_viewer_image()
 
@@ -556,6 +611,14 @@ class CTScanWindow(QMainWindow):
         self.displayed_float_image = None
         self.show_gray_image(display_image)
 
+        self.image_viewer.set_info(
+            slice_text="Projection",
+            value_text=(
+                f"display range {low:.0f} to {high:.0f} counts "
+                f"(raw detector values)"
+            ),
+        )
+
     def display_reconstruction_slice(self, index):
 
         if self.recon_result is None:
@@ -575,6 +638,21 @@ class CTScanWindow(QMainWindow):
         self.slice_label.setText(
             f"Slice {index + 1} / {volume.shape[0]}    "
             f"z = {height_mm:+.3f} mm"
+        )
+
+        voxel = self.recon_result.voxel_mm
+        rows, columns = volume.shape[1], volume.shape[2]
+
+        self.image_viewer.set_info(
+            slice_text=(
+                f"Slice {index + 1} / {volume.shape[0]}    "
+                f"z = {height_mm:+.3f} mm"
+            ),
+            dims=(
+                f"{columns} x {rows} px  "
+                f"({columns * voxel:.2f} x {rows * voxel:.2f} mm, "
+                f"voxel {voxel * 1000:.1f} um)"
+            ),
         )
 
     def slice_height_mm(self, index):
@@ -609,6 +687,13 @@ class CTScanWindow(QMainWindow):
 
         # Display the selected TIFF
         self.display_projection(projection_file)
+
+        self.image_viewer.set_info(
+            slice_text=(
+                f"Projection {projection_number} / "
+                f"{len(self.projection_set.files)}   {angle:.2f} deg"
+            )
+        )
 
         # Update the information label
         self.projection_info.setText(
@@ -677,7 +762,7 @@ class CTScanWindow(QMainWindow):
                 str(error),
             )
 
-            self.statusBar().showMessage(
+            self.set_status(
                 "Scan loading failed"
             )
 
@@ -740,10 +825,11 @@ class CTScanWindow(QMainWindow):
         # Prepare the Volume tab for this scan
         self.prepare_volume_controls(scan)
         self.prepare_cor_controls(scan)
+        self.update_scan_info()
         self.refresh_buttons()
 
         # Update application status
-        self.statusBar().showMessage(
+        self.set_status(
             f"Scan loaded | {len(self.projection_files)} TIFF files found | "
             f"{scan.n_matched} matched to angles"
         )
@@ -1318,7 +1404,7 @@ class CTScanWindow(QMainWindow):
 
         self.cor_status.setText(message)
 
-        self.statusBar().showMessage(
+        self.set_status(
             "Manual COR values applied"
         )
 
@@ -1419,7 +1505,7 @@ class CTScanWindow(QMainWindow):
             estimate["recommended_offset_px_unbinned"]
         )
 
-        self.statusBar().showMessage("Centre of rotation estimated")
+        self.set_status("Centre of rotation estimated")
 
     def use_cor_estimate(self):
 
@@ -1465,8 +1551,18 @@ class CTScanWindow(QMainWindow):
         self.step_input.setValue(2)
         self.step_input.setPrefix("every ")
 
+        self.workers_input = QSpinBox()
+        self.workers_input.setRange(1, 64)
+        self.workers_input.setValue(parallel.default_workers())
+        self.workers_input.setSuffix(" processes")
+        self.workers_input.setToolTip(
+            "How many CPU cores work on the reconstruction at the same time. "
+            "The default leaves one core free for the window."
+        )
+
         data_form.addRow("Detector binning:", self.binning_input)
         data_form.addRow("Projections:", self.step_input)
+        data_form.addRow("Use:", self.workers_input)
 
         layout.addWidget(data_group)
 
@@ -1558,18 +1654,22 @@ class CTScanWindow(QMainWindow):
         self.autosave_checkbox = QCheckBox("Save when reconstruction finishes")
         self.autosave_checkbox.setChecked(True)
 
-        output_layout.addWidget(self.format_stack_checkbox)
-        output_layout.addWidget(self.format_float_checkbox)
-        output_layout.addWidget(self.format_slices_checkbox)
-        output_layout.addWidget(self.format_vol_checkbox)
-        output_layout.addWidget(self.autosave_checkbox)
+        options = CollapsibleSection("Options", expanded=True)
+
+        options.body.addWidget(self.format_stack_checkbox)
+        options.body.addWidget(self.format_float_checkbox)
+        options.body.addWidget(self.format_slices_checkbox)
+        options.body.addWidget(self.format_vol_checkbox)
+        options.body.addWidget(self.autosave_checkbox)
 
         self.run_label_input = QLineEdit()
         self.run_label_input.setPlaceholderText(
             "Optional note for this run, e.g. cor 11.0 bh 0.02"
         )
-        output_layout.addWidget(QLabel("Run label (kept with the saved run):"))
-        output_layout.addWidget(self.run_label_input)
+        options.body.addWidget(QLabel("Run label (kept with the saved run):"))
+        options.body.addWidget(self.run_label_input)
+
+        output_layout.addWidget(options)
 
         layout.addWidget(output_group)
 
@@ -1578,20 +1678,10 @@ class CTScanWindow(QMainWindow):
         # --------------------------------
         button_layout = QHBoxLayout()
 
-        self.reconstruct_button = QPushButton("Reconstruct")
-        self.reconstruct_button.setEnabled(False)
-        self.reconstruct_button.clicked.connect(self.start_reconstruction)
-
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setEnabled(False)
-        self.cancel_button.clicked.connect(self.cancel_job)
-
         self.save_button = QPushButton("Save result")
         self.save_button.setEnabled(False)
         self.save_button.clicked.connect(self.save_reconstruction)
 
-        button_layout.addWidget(self.reconstruct_button)
-        button_layout.addWidget(self.cancel_button)
         button_layout.addWidget(self.save_button)
 
         layout.addLayout(button_layout)
@@ -1618,15 +1708,6 @@ class CTScanWindow(QMainWindow):
 
         layout.addWidget(runs_group)
 
-        self.progress_label = QLabel("Idle")
-        self.progress_label.setWordWrap(True)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 1)
-        self.progress_bar.setValue(0)
-
-        layout.addWidget(self.progress_label)
-        layout.addWidget(self.progress_bar)
 
         # --------------------------------
         # Result browsing
@@ -1811,7 +1892,7 @@ class CTScanWindow(QMainWindow):
         self.slice_slider.setValue(count // 2)
         self.display_reconstruction_slice(count // 2)
 
-        self.statusBar().showMessage(
+        self.set_status(
             f"Opened {self.saved_reconstruction[1].name} "
             f"({'32-bit float, exact values' if kind == 'f32' else '16-bit, values limited to ' + format(low, '.4g') + ' to ' + format(high, '.4g') + ' 1/mm'}"
             f", {count} slices)"
@@ -1989,6 +2070,8 @@ class CTScanWindow(QMainWindow):
             has and self.approved_offset is not None and not busy
         )
         self.cancel_button.setEnabled(busy)
+        self.bottom_preview_button.setEnabled(has and not busy)
+        self.image_viewer.preview_button.setEnabled(has and not busy)
         self.save_button.setEnabled(
             self.recon_result is not None and not busy
         )
@@ -2242,6 +2325,21 @@ class CTScanWindow(QMainWindow):
 
         self.show_gray_image(viewing.to_display_uint8(image, low, high))
 
+        finite = image[np.isfinite(image)]
+        value_text = ""
+
+        if finite.size:
+            value_text = (
+                f"values {float(finite.min()):.4g} to "
+                f"{float(finite.max()):.4g} 1/mm    "
+                f"grey window {low:.4g} to {high:.4g}"
+            )
+
+        self.image_viewer.set_info(
+            slice_text="Preview slice",
+            value_text=value_text,
+        )
+
     # -- preview --------------------------------------------------------
     def start_preview(self):
 
@@ -2304,7 +2402,7 @@ class CTScanWindow(QMainWindow):
         self.update_thumbnail()
         self.refresh_buttons()
 
-        self.statusBar().showMessage("Preview ready")
+        self.set_status("Preview ready")
 
     def approve_preview(self):
 
@@ -2329,7 +2427,7 @@ class CTScanWindow(QMainWindow):
 
         self.tabs.setCurrentIndex(self.tabs.indexOf(self.volume_tab))
 
-        self.statusBar().showMessage("Preview approved")
+        self.set_status("Preview approved")
 
     # -- candidates -----------------------------------------------------
     def candidate_centre_offset(self):
@@ -2421,7 +2519,7 @@ class CTScanWindow(QMainWindow):
 
         self.refresh_buttons()
 
-        self.statusBar().showMessage(
+        self.set_status(
             "Candidate slices ready - pick one from the list"
         )
 
@@ -2600,9 +2698,11 @@ class CTScanWindow(QMainWindow):
         self.worker.cancelled.connect(self.on_job_cancelled)
         self.worker.finished.connect(self.on_worker_finished)
 
+        self.job_progress_start = None
+
         self.progress_label.setText(f"{title}...")
         self.progress_bar.setRange(0, 0)
-        self.statusBar().showMessage(f"{title}...")
+        self.set_status(f"{title}...")
 
         self.set_busy(True)
 
@@ -2615,9 +2715,44 @@ class CTScanWindow(QMainWindow):
             self.cancel_button.setEnabled(False)
             self.progress_label.setText("Cancelling...")
 
+    @staticmethod
+    def format_duration(seconds):
+
+        seconds = int(max(0, seconds))
+        hours, rest = divmod(seconds, 3600)
+        minutes, secs = divmod(rest, 60)
+
+        if hours:
+            return f"{hours} h {minutes:02d} min"
+        if minutes:
+            return f"{minutes} min {secs:02d} s"
+        return f"{secs} s"
+
     def on_job_progress(self, stage, done, total):
 
-        self.progress_label.setText(f"{stage}: {done} / {total}")
+        text = f"{stage}: {done} / {total}"
+
+        now = time.time()
+        start = getattr(self, "job_progress_start", None)
+
+        # progress since the first report of this job, so a resumed run
+        # (which starts part-way) still gives a sensible estimate
+        if start is None or stage != start[0]:
+            self.job_progress_start = (stage, now, done)
+        else:
+            _, t0, d0 = start
+            gained = done - d0
+            elapsed = now - t0
+
+            if gained > 0 and elapsed > 5 and total > d0:
+                left = elapsed * (total - done) / gained
+                text += (
+                    f"  ({100.0 * done / max(1, total):.0f} %, "
+                    f"elapsed {self.format_duration(elapsed)}, "
+                    f"about {self.format_duration(left)} left)"
+                )
+
+        self.progress_label.setText(text)
         self.progress_bar.setRange(0, max(1, total))
         self.progress_bar.setValue(done)
 
@@ -2641,7 +2776,7 @@ class CTScanWindow(QMainWindow):
 
         QMessageBox.critical(self, "Job failed", message)
 
-        self.statusBar().showMessage("Job failed")
+        self.set_status("Job failed")
 
     def on_job_cancelled(self):
 
@@ -2649,7 +2784,7 @@ class CTScanWindow(QMainWindow):
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
 
-        self.statusBar().showMessage("Job cancelled")
+        self.set_status("Job cancelled")
 
     def on_worker_finished(self):
 
@@ -2664,9 +2799,22 @@ class CTScanWindow(QMainWindow):
 
     def closeEvent(self, event):
 
-        if self.worker is not None:
+        if self.worker is not None and self.worker.isRunning():
+            answer = QMessageBox.question(
+                self,
+                "A job is running",
+                "A job is still running. Closing now stops it. A "
+                "reconstruction saves its progress when it stops, so you can "
+                "resume it next time with the same settings.\n\n"
+                "Stop it and close?",
+            )
+
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
             self.worker.request_cancel()
-            self.worker.wait(10000)
+            self.worker.wait(120000)
 
         super().closeEvent(event)
 
@@ -2723,6 +2871,53 @@ class CTScanWindow(QMainWindow):
         projection_set = self.projection_set
         xtekct = self.xtekct_data
 
+        # Checkpoints live next to the saved runs. A run stopped earlier with
+        # exactly these settings can be continued.
+        output_root = self.output_folder_input.text().strip()
+        checkpoint_root = (
+            Path(output_root) / self.xtekct_path.stem / "_checkpoints"
+            if output_root
+            else None
+        )
+
+        if checkpoint_root is not None:
+            try:
+                found = jobs.find_checkpoint(
+                    checkpoint_root, projection_set, xtekct, settings
+                )
+            except Exception:
+                found = None
+
+            if found is not None:
+                box = QMessageBox(self)
+                box.setWindowTitle("Resume?")
+                box.setText(
+                    f"A reconstruction with exactly these settings was "
+                    f"stopped at {100.0 * found['fraction']:.0f} %."
+                )
+                resume_button = box.addButton(
+                    "Resume", QMessageBox.ButtonRole.AcceptRole
+                )
+                restart_button = box.addButton(
+                    "Start over", QMessageBox.ButtonRole.DestructiveRole
+                )
+                box.addButton(QMessageBox.StandardButton.Cancel)
+                box.exec()
+
+                clicked = box.clickedButton()
+
+                if clicked is restart_button:
+                    parallel.clear_checkpoint(found["folder"])
+                elif clicked is not resume_button:
+                    return
+
+            elif self.offer_to_check_stopped_run(
+                checkpoint_root, projection_set, xtekct, settings
+            ):
+                return
+
+        workers = self.workers_input.value()
+
         self.recon_settings_used = settings
 
         self.start_job(
@@ -2732,9 +2927,110 @@ class CTScanWindow(QMainWindow):
                 settings,
                 progress=progress,
                 cancelled=cancelled,
+                workers=workers,
+                checkpoint_root=checkpoint_root,
             ),
             "Reconstructing",
             self.on_reconstruction_done,
+        )
+
+    def offer_to_check_stopped_run(
+        self, checkpoint_root, projection_set, xtekct, settings
+    ):
+
+        """A stopped run exists but is not recognised as belonging to the
+        current settings. Offer to check it against them (one slice is rebuilt
+        and compared). Returns True when the start should be abandoned."""
+
+        try:
+            stopped = jobs.list_stopped_runs(checkpoint_root)
+        except Exception:
+            return False
+
+        if not stopped:
+            return False
+
+        best = max(stopped, key=lambda run: run["fraction"])
+
+        box = QMessageBox(self)
+        box.setWindowTitle("A stopped run was found")
+        box.setText(
+            f"A reconstruction that was stopped at "
+            f"{100.0 * best['fraction']:.0f} % exists, but it is not recorded "
+            f"under these exact settings."
+        )
+        box.setInformativeText(
+            "The app can check whether it was made with the settings that "
+            "are in the window now. It rebuilds one slice from the saved "
+            "projections and compares it with what was saved (a few "
+            "minutes). If they agree you can resume it. If not, nothing is "
+            "changed or lost."
+        )
+        check_button = box.addButton(
+            "Check it", QMessageBox.ButtonRole.AcceptRole
+        )
+        box.addButton(
+            "Ignore it and start a new run",
+            QMessageBox.ButtonRole.DestructiveRole,
+        )
+        cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+
+        clicked = box.clickedButton()
+
+        if clicked is cancel_button:
+            return True
+
+        if clicked is not check_button:
+            return False
+
+        folder = best["folder"]
+
+        self.start_job(
+            lambda progress, cancelled: jobs.verify_stopped_run(
+                projection_set,
+                xtekct,
+                settings,
+                folder,
+                checkpoint_root,
+                progress=progress,
+                cancelled=cancelled,
+            ),
+            "Checking the stopped run",
+            self.on_stopped_run_checked,
+        )
+
+        return True
+
+    def on_stopped_run_checked(self, result):
+
+        if result["match"]:
+            QMessageBox.information(
+                self,
+                "It matches",
+                f"The stopped run ({100.0 * result['done'] / max(1, result['total']):.0f} % "
+                f"of the projections) was made with exactly these settings "
+                f"(difference {result['error']:.1e}).\n\n"
+                "Press Run reconstruction again and choose Resume.",
+            )
+            return
+
+        if result.get("reason"):
+            text = result["reason"]
+        else:
+            text = (
+                f"The saved slice differs from the one rebuilt with the "
+                f"current settings (relative difference {result['error']:.1e}). "
+                f"Something in the window is not what the stopped run used: "
+                f"the centre of rotation, white level, filter, cutoff, "
+                f"beam hardening, binning or the mirror setting."
+            )
+
+        QMessageBox.warning(
+            self,
+            "It does not match",
+            text + "\n\nNothing was changed. Adjust the settings and check "
+            "again, or start a new run.",
         )
 
     def on_reconstruction_done(self, result):
@@ -2771,7 +3067,7 @@ class CTScanWindow(QMainWindow):
 
         offset = result.cor_info["offset_from_centre_binned_px"]
 
-        self.statusBar().showMessage(
+        self.set_status(
             f"Reconstruction finished in {result.seconds:.0f} s | "
             f"COR offset {offset * settings.binning:+.2f} px"
         )
@@ -2848,7 +3144,7 @@ class CTScanWindow(QMainWindow):
             QMessageBox.critical(self, "Saving failed", str(error))
             return
 
-        self.statusBar().showMessage(
+        self.set_status(
             f"Saved {len(saved['files'])} items to {folder}"
         )
 
@@ -2867,6 +3163,8 @@ def main():
 
     if app is None:
         app = QApplication([])
+
+    theme.apply_theme(app)
 
     window = CTScanWindow()
     window.show()
