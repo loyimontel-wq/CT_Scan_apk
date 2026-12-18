@@ -13,21 +13,47 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 
-BACKGROUND = "#171D27"
-PANEL = "#222B39"
-PANEL_2 = "#293546"
-INPUT = "#1B2330"
-BORDER = "#39485C"
-PRIMARY = "#1976D2"
-PRIMARY_HOVER = "#2B8AE3"
-HIGHLIGHT = "#42A5F5"
-TEXT = "#F0F3F8"
-TEXT_SECONDARY = "#AEB9C8"
-TEXT_DISABLED = "#6B778A"
-SUCCESS = "#72C943"
-WARNING = "#F5B942"
-ERROR = "#EF5350"
-VIEWER_BACKGROUND = "#0B0F15"
+
+
+
+
+# NEC-inspired mixed light/dark application theme
+
+# Brand colours
+PERSIAN_BLUE = "#1825AA"
+CERULEAN = "#008AAB"
+ROYAL_BLUE = "#29479B"
+DEEP_NAVY = "#0C0033"
+PURE_WHITE = "#FFFFFF"
+
+# Light workspace surfaces
+BACKGROUND = "#F0F2F7"
+PANEL = "#FFFFFF"
+PANEL_2 = "#F7F8FB"
+INPUT = "#FFFFFF"
+
+# Text
+TEXT = "#202B40"
+TEXT_SECONDARY = "#66738A"
+TEXT_DISABLED = "#929DB0"
+
+# Borders and separators
+BORDER = "#DCE2EC"
+
+# Image viewer
+VIEWER_BACKGROUND = DEEP_NAVY
+
+# Interactive states
+PRIMARY = ROYAL_BLUE
+PRIMARY_HOVER = "#3557B0"
+ACTIVE = PERSIAN_BLUE
+HIGHLIGHT = CERULEAN
+
+# Status colours
+SUCCESS = "#23845F"
+WARNING = "#B7791F"
+ERROR = "#C43D4B"
+
 
 
 # --------------------------------------------------------------------------
@@ -428,6 +454,61 @@ QSplitter::handle {{
     color: {TEXT_SECONDARY};
     font-size: 9pt;
 }}
+
+
+/* ---- workspace and dock panels -------------------------------------- */
+
+QDockWidget {{
+    color: #F2F6FC;
+    font-weight: 600;
+    border: 1px solid #294A73;
+    background-color: #12264A;
+}}
+
+QDockWidget::title {{
+    background-color: #193B68;
+    padding: 9px 10px;
+    border-bottom: 1px solid #294A73;
+}}
+
+QToolBar {{
+    background-color: #12264A;
+    border: none;
+    border-bottom: 1px solid #294A73;
+    spacing: 6px;
+    padding: 6px;
+}}
+
+QToolBar QToolButton {{
+    background-color: #193B68;
+    color: #F2F6FC;
+    border: 1px solid #294A73;
+    border-radius: 6px;
+    padding: 8px 14px;
+}}
+
+QToolBar QToolButton:hover {{
+    background-color: #2346B8;
+    border-color: #2EA8E6;
+}}
+
+QToolBar QToolButton:checked {{
+    background-color: #2346B8;
+    border: 1px solid #2EA8E6;
+    color: white;
+}}
+
+QMainWindow::separator {{
+    background-color: #294A73;
+    width: 4px;
+    height: 4px;
+}}
+
+QStatusBar {{
+    background-color: #12264A;
+    color: #AFC1D8;
+}}
+
 """
 
 

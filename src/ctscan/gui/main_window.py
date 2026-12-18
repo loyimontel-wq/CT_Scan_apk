@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QSplitter,
     QVBoxLayout,
     QWidget,
+    QDockWidget,
+    QToolBar,
     QMessageBox,
     QHBoxLayout,
     QPushButton,
@@ -286,6 +288,268 @@ class CTScanWindow(QMainWindow):
         self.connect_preview_signals()
         self.refresh_buttons()
 
+    def create_main_layout(self):
+
+        # ---------------------------------------------------------
+        # Main image viewer
+        # ---------------------------------------------------------
+
+        self.image_viewer = ImageViewer()
+        self.viewer_label = self.image_viewer.canvas
+        self.viewer = self.image_viewer
+
+        self.image_viewer.preview_button.clicked.connect(
+            self.start_preview
+        )
+
+        self.image_viewer.fullscreenToggled.connect(
+            self.toggle_fullscreen
+        )
+
+        # ---------------------------------------------------------
+        # Workspace pages
+        # ---------------------------------------------------------
+
+        self.tabs = NavTabs(self)
+
+        self.tabs.addTab(
+            self.create_image_tab(),
+            "Inspection",
+            theme.make_icon("image")
+        )
+
+        self.tabs.addTab(
+            self.create_cor_tab(),
+            "Reconstruction",
+            theme.make_icon("cor")
+        )
+
+        setup_tab = QWidget()
+        setup_layout = QVBoxLayout(setup_tab)
+
+        self.setup_info = QLabel(
+            "Load a CT scan to view its metadata."
+        )
+        self.setup_info.setWordWrap(True)
+
+        setup_layout.addWidget(self.setup_info)
+        setup_layout.addStretch()
+
+        self.tabs.addTab(
+            setup_tab,
+            "Setup",
+            theme.make_icon("setup")
+        )
+
+        self.tabs.addTab(
+            self.create_calibration_tab(),
+            "Calibration",
+            theme.make_icon("calibration")
+        )
+
+        self.tabs.addTab(
+            self.create_volume_tab(),
+            "Volume",
+            theme.make_icon("volume")
+        )
+
+        # Analysis is a placeholder until its tools are implemented.
+        analysis_tab = QWidget()
+        analysis_layout = QVBoxLayout(analysis_tab)
+
+        analysis_title = QLabel("Reconstruction Analysis")
+        analysis_title.setStyleSheet(
+            "font-size: 16pt; font-weight: 600;"
+        )
+
+        analysis_description = QLabel(
+            "Analysis tools will be available here. "
+            "This workspace is reserved for measurements, "
+            "image statistics and reconstruction inspection."
+        )
+        analysis_description.setWordWrap(True)
+
+        analysis_layout.addWidget(analysis_title)
+        analysis_layout.addWidget(analysis_description)
+        analysis_layout.addStretch()
+
+        self.tabs.addTab(
+            analysis_tab,
+            "Analysis",
+            theme.make_icon("info")
+        )
+
+        # ---------------------------------------------------------
+        # Top workspace toolbar
+        # ---------------------------------------------------------
+
+        self.workspace_toolbar = QToolBar("Workspaces", self)
+        self.workspace_toolbar.setObjectName("workspaceToolbar")
+        self.workspace_toolbar.setMovable(False)
+        self.workspace_toolbar.setFloatable(False)
+
+        # Reuse the existing navigation tabs.
+        self.workspace_toolbar.addWidget(self.tabs.bar)
+
+        self.addToolBar(
+            Qt.ToolBarArea.TopToolBarArea,
+            self.workspace_toolbar
+        )
+
+        # ---------------------------------------------------------
+        # LEFT: Project explorer
+        # ---------------------------------------------------------
+
+        self.left_panel = QWidget()
+        project_layout = QVBoxLayout(self.left_panel)
+
+        project_layout.setContentsMargins(10, 10, 10, 10)
+        project_layout.setSpacing(12)
+
+        project_heading = QLabel("PROJECT EXPLORER")
+        project_heading.setStyleSheet(
+            "font-weight: 700; color: #2EA8E6; "
+            "letter-spacing: 1px;"
+        )
+
+        project_description = QLabel(
+            "Loaded scan and acquisition information"
+        )
+        project_description.setWordWrap(True)
+        project_description.setStyleSheet(
+            f"color: {theme.TEXT_SECONDARY};"
+        )
+
+        project_layout.addWidget(project_heading)
+        project_layout.addWidget(project_description)
+
+        self.scan_info_section = self.create_scan_info_section()
+        project_layout.addWidget(self.scan_info_section)
+
+        project_layout.addStretch()
+
+        self.project_dock = QDockWidget(
+            "Project Explorer",
+            self
+        )
+        self.project_dock.setObjectName("projectDock")
+        self.project_dock.setWidget(self.left_panel)
+
+        self.project_dock.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea |
+            Qt.DockWidgetArea.RightDockWidgetArea
+        )
+
+        self.project_dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QDockWidget.DockWidgetFeature.DockWidgetFloatable |
+            QDockWidget.DockWidgetFeature.DockWidgetClosable
+        )
+
+        self.addDockWidget(
+            Qt.DockWidgetArea.LeftDockWidgetArea,
+            self.project_dock
+        )
+
+        # ---------------------------------------------------------
+        # RIGHT: Contextual workspace settings
+        # ---------------------------------------------------------
+
+        self.settings_dock = QDockWidget(
+            "Workspace Properties",
+            self
+        )
+        self.settings_dock.setObjectName("settingsDock")
+
+        self.settings_dock.setWidget(self.tabs.stack)
+
+        self.settings_dock.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea |
+            Qt.DockWidgetArea.RightDockWidgetArea
+        )
+
+        self.settings_dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QDockWidget.DockWidgetFeature.DockWidgetFloatable |
+            QDockWidget.DockWidgetFeature.DockWidgetClosable
+        )
+
+        self.addDockWidget(
+            Qt.DockWidgetArea.RightDockWidgetArea,
+            self.settings_dock
+        )
+
+        # ---------------------------------------------------------
+        # CENTRE: Main image viewing area
+        # ---------------------------------------------------------
+
+        self.setCentralWidget(self.image_viewer)
+
+        # ---------------------------------------------------------
+        # BOTTOM: Processing and status panel
+        # ---------------------------------------------------------
+
+        action_bar = self.create_action_bar()
+
+        self.processing_dock = QDockWidget(
+            "Processing and Status",
+            self
+        )
+        self.processing_dock.setObjectName("processingDock")
+        self.processing_dock.setWidget(action_bar)
+
+        self.processing_dock.setAllowedAreas(
+            Qt.DockWidgetArea.BottomDockWidgetArea
+        )
+
+        self.processing_dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+
+        self.addDockWidget(
+            Qt.DockWidgetArea.BottomDockWidgetArea,
+            self.processing_dock
+        )
+
+        # ---------------------------------------------------------
+        # Initial panel sizes
+        # ---------------------------------------------------------
+
+        self.resizeDocks(
+            [self.project_dock, self.settings_dock],
+            [260, 350],
+            Qt.Orientation.Horizontal
+        )
+
+        self.resizeDocks(
+            [self.processing_dock],
+            [100],
+            Qt.Orientation.Vertical
+        )
+
+        # Keep the existing navigation references working.
+        self.nav_widget = self.workspace_toolbar
+        self.splitter = None
+
+        # ---------------------------------------------------------
+        # Existing application connections
+        # ---------------------------------------------------------
+
+        self.binning_input.valueChanged.connect(
+            self.update_scan_info
+        )
+
+        QShortcut(
+            QKeySequence("Esc"),
+            self
+        ).activated.connect(self.leave_fullscreen)
+
+        self.connect_preview_signals()
+        self.refresh_buttons()
+
+        self.setStatusBar(self.statusBar())
+
     # ------------------------------------------------------------------
     # Scan information, bottom bar, full screen
     # ------------------------------------------------------------------
@@ -468,19 +732,33 @@ class CTScanWindow(QMainWindow):
         self.status_text.setText(str(text))
         self.status_text.setToolTip(str(text))
 
+        
     def toggle_fullscreen(self, on):
-
-        self.left_panel.setVisible(not on)
-        self.nav_widget.setVisible(not on)
-        self.menuBar().setVisible(not on)
 
         if on:
             self._was_maximized = self.isMaximized()
+
+            self.project_dock.hide()
+            self.settings_dock.hide()
+            self.processing_dock.hide()
+            self.workspace_toolbar.hide()
+            self.menuBar().hide()
+
             self.showFullScreen()
-        elif getattr(self, "_was_maximized", False):
-            self.showMaximized()
+
         else:
-            self.showNormal()
+            self.menuBar().show()
+            self.workspace_toolbar.show()
+
+            self.project_dock.show()
+            self.settings_dock.show()
+            self.processing_dock.show()
+
+            if getattr(self, "_was_maximized", False):
+                self.showMaximized()
+            else:
+                self.showNormal()
+
 
     def leave_fullscreen(self):
 
